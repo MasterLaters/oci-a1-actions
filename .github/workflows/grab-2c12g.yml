@@ -25,13 +25,13 @@ env:
   BOOT_GB: '100'
   SHAPE: VM.Standard.A1.Flex
   INTERVAL: '30'
-  ATTEMPTS: '6'
+  ATTEMPTS: '600'
   ADS: 'DFSB:PHX-AD-1,DFSB:PHX-AD-2,DFSB:PHX-AD-3'
 
 jobs:
   grab:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 340
     steps:
       - name: Install OCI CLI
         run: |
@@ -79,6 +79,16 @@ jobs:
           META=$(printf '{"ssh_authorized_keys":"%s"}' "$SSH_PUBLIC_KEY")
 
           for i in $(seq 1 "$ATTEMPTS"); do
+            # a long run must re-check the cloud now and then, not only once at the start
+            if (( i % 20 == 0 )); then
+              dup=$(live_ids)
+              if [ -n "$dup" ]; then
+                echo "already exists, nothing to launch:"
+                echo "$dup" | redact
+                echo "LAUNCHED=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
             AD="${AD_ARR[$(( (i - 1) % ${#AD_ARR[@]} ))]}"
             out=$(oci compute instance launch --no-retry \
               --compartment-id "$COMPARTMENT_ID" \
