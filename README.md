@@ -14,10 +14,20 @@
 
 仓库 <https://github.com/MasterLaters/oci-a1-actions>（public）已建好并推送：
 
-- 两个 workflow 均为 `active`，cron `*/10` 已生效
-- 9 个 repository secrets 已全部写入（值取自本机 `~/.oci/config`、`oci_api_key.pem`、`retry.sh`、`~/.ssh/oci_prysm.pub`）
+- 两个 workflow 均为 `active`，cron `*/10`
+- 9 个 repository secrets 已全部写入（值取自本机 `~/.oci/config`、`~/.oci/oci_api_key.pem`、`~/.oci/retry.sh`、`~/.ssh/oci_prysm.pub`）
 - `workflow_dispatch` 试跑通过：`attempt 1..6` 全部 `out of capacity`，正常退出，`LAUNCHED=false`
 - 本机 `watch.sh` 未在运行；开机自启项已改名为 `oci-a1-watch.vbs.off`
+
+### 日志脱敏
+
+public 仓库的运行日志人人可看，所以 workflow 第一段就定义了 `redact()`：
+
+- OCID 压成前缀形式 `ocid1.instance.oc1.phx.<redacted>`
+- 报错不再打印 OCI 原始输出，只留错误码：`::error::fatal error (LimitExceeded)`
+- request-id、UUID 一并打码
+
+密钥本身始终只在 Secrets 里：代码只引用名字，日志里自动显示为 `***`。
 
 ## 文件
 
@@ -26,11 +36,11 @@
 .github/workflows/grab-4c24g.yml   4 OCPU / 24 GB / 200 GB  每 10 分钟，单次最多 6 次尝试
 ```
 
-单次运行内部循环 6 次 × 30–40 秒，所以有效频率约 90 秒一次。`TooManyRequests` 额外退避 30 秒；`LimitExceeded` / 鉴权 / 参数错误直接 exit 1，不再浪费请求。
+单次运行内部循环 6 次 × 30–40 秒，所以运行内的实际频率约 30–40 秒一次，两次运行之间大约空 5 分钟。`TooManyRequests` 额外退避 30 秒；`LimitExceeded` / 鉴权 / 参数错误直接 exit 1，不再浪费请求。
 
 ## 一、准备仓库
 
-1. 在 GitHub 新建仓库。**建议 public**：私有仓库每月只有 2000 Actions 分钟，这个任务一天约 150 次 × 1 分钟 ≈ 4500 分钟/月，会超额；public 仓库不计分钟。
+1. 在 GitHub 新建仓库，**必须是 public**：私有仓库每月只有 2000 Actions 分钟，而实测单次 4–5 分钟、每台 144 次/天，两台约 1300 分钟/天，额度一天半就用光，之后 schedule 会被静默停掉并按分钟计费；public 仓库不计分钟。
 2. 把 `.github/workflows/` 整个目录推到仓库的**默认分支**（schedule 只认默认分支）。
 3. Settings → Actions → General，确认允许 Actions 运行（public 仓库默认允许）。
 
@@ -42,15 +52,15 @@ Settings → Secrets and variables → Actions → New repository secret，逐�
 
 | Secret | 值从哪来 |
 |---|---|
-| `OCI_CLI_USER` | `C:\Users\zhaoc\.oci\config` 里的 `user=` |
+| `OCI_CLI_USER` | `~/.oci/config` 里的 `user=` |
 | `OCI_CLI_FINGERPRINT` | 同上的 `fingerprint=` |
 | `OCI_CLI_TENANCY` | 同上的 `tenancy=` |
 | `OCI_CLI_REGION` | `us-phoenix-1` |
-| `OCI_CLI_KEY_CONTENT` | `C:\Users\zhaoc\.oci\oci_api_key.pem` **全文**，含 `-----BEGIN/END PRIVATE KEY-----` |
+| `OCI_CLI_KEY_CONTENT` | `~/.oci/oci_api_key.pem` **全文**，含 `-----BEGIN/END PRIVATE KEY-----` |
 | `OCI_COMPARTMENT_ID` | 等于 tenancy OCID |
 | `OCI_SUBNET_ID` | `retry.sh` 里 `SUBNET=` 的值 |
 | `OCI_IMAGE_ID` | `retry.sh` 里 `IMG=` 的值 |
-| `SSH_PUBLIC_KEY` | `C:\Users\zhaoc\.ssh\oci_prysm.pub` 的内容（`ssh-ed25519 ...` 一行） |
+| `SSH_PUBLIC_KEY` | `~/.ssh/oci_prysm.pub` 的内容（`ssh-ed25519 ...` 一行） |
 
 AD 列表写在 workflow 的 `ADS` 里（`DFSB:PHX-AD-1..3`），轮转顺序和本地脚本一致。
 
@@ -59,10 +69,12 @@ AD 列表写在 workflow 的 `ADS` 里（`DFSB:PHX-AD-1..3`），轮转顺序和
 Actions → 左侧选 `grab-a1-2c12g` → Run workflow。跑一次确认日志正常：
 
 - `attempt 1 @ DFSB:PHX-AD-1: out of capacity` → 正常，等下一次 cron
-- `LAUNCHED prysm-2c12g ocid1.instance...` → 抢到了，随后会自动执行清理重复 + 禁用自己
-- `::error::fatal error` → 配额/鉴权问题，去控制台核对，修好后重新启用 workflow
+- `LAUNCHED prysm-2c12g ocid1.instance.oc1.phx.<redacted>` → 抢到了，随后会自动执行清理重复 + 禁用自己
+- `::error::fatal error (LimitExceeded)` 这类带错误码的行 → 配额/鉴权问题，去控制台核对，修好后重新启用 workflow
 
 `grab-a1-4c24g` 同样手动跑一次确认。
+
+注意 GitHub 的 cron 是 best-effort：新仓库的第一个定时任务可能等 20–60 分钟才被调度，之后高峰期也会推迟几分钟到几十分钟。
 
 ## 四、停掉本地那一套
 
@@ -70,7 +82,7 @@ Actions → 左侧选 `grab-a1-2c12g` → Run workflow。跑一次确认日志�
 
 ```powershell
 # 停掉正在跑的本机看门狗
-New-Item -ItemType File C:\Users\zhaoc\.oci\stop.flag -Force
+New-Item -ItemType File "$env:USERPROFILE\.oci\stop.flag" -Force
 # 取消开机自启（改名即可，想恢复就改回来）
 Rename-Item "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\oci-a1-watch.vbs" oci-a1-watch.vbs.off
 ```
