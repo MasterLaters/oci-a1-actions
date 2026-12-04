@@ -10,6 +10,15 @@
 | 3 | 成功后 `Terminate duplicates, keep the oldest` | 极端竞态下多开的那台，自动保留最早、终止其余 |
 | 4 | 成功后 `gh workflow disable` | 忘了手动关，每 10 分钟再开一台（maoucodes 项目的坑） |
 
+## 部署状态（2026-12-05）
+
+仓库 <https://github.com/MasterLaters/oci-a1-actions>（public）已建好并推送：
+
+- 两个 workflow 均为 `active`，cron `*/10` 已生效
+- 9 个 repository secrets 已全部写入（值取自本机 `~/.oci/config`、`oci_api_key.pem`、`retry.sh`、`~/.ssh/oci_prysm.pub`）
+- `workflow_dispatch` 试跑通过：`attempt 1..6` 全部 `out of capacity`，正常退出，`LAUNCHED=false`
+- 本机 `watch.sh` 未在运行；开机自启项已改名为 `oci-a1-watch.vbs.off`
+
 ## 文件
 
 ```
@@ -41,7 +50,7 @@ Settings → Secrets and variables → Actions → New repository secret，逐�
 | `OCI_COMPARTMENT_ID` | 等于 tenancy OCID |
 | `OCI_SUBNET_ID` | `retry.sh` 里 `SUBNET=` 的值 |
 | `OCI_IMAGE_ID` | `retry.sh` 里 `IMG=` 的值 |
-| `SSH_PUBLIC_KEY` | `C:\Users\zhaoc\.ssh\oci_prysm.pub` 的内容（`ssh-rsa ...` 一行） |
+| `SSH_PUBLIC_KEY` | `C:\Users\zhaoc\.ssh\oci_prysm.pub` 的内容（`ssh-ed25519 ...` 一行） |
 
 AD 列表写在 workflow 的 `ADS` 里（`DFSB:PHX-AD-1..3`），轮转顺序和本地脚本一致。
 
