@@ -32,11 +32,13 @@ public 仓库的运行日志人人可看，所以 workflow 第一段就定义了
 ## 文件
 
 ```
-.github/workflows/grab-2c12g.yml   2 OCPU / 12 GB / 100 GB  每 10 分钟，单次最多 6 次尝试
-.github/workflows/grab-4c24g.yml   4 OCPU / 24 GB / 200 GB  每 10 分钟，单次最多 6 次尝试
+.github/workflows/grab-2c12g.yml   2 OCPU / 12 GB / 100 GB  每 10 分钟触发；单次运行持续 320 分钟
+.github/workflows/grab-4c24g.yml   4 OCPU / 24 GB / 200 GB  每 10 分钟触发；单次运行持续 320 分钟
 ```
 
-单次运行内部循环 6 次 × 30–40 秒，所以运行内的实际频率约 30–40 秒一次，两次运行之间大约空 5 分钟。`TooManyRequests` 额外退避 30 秒；`LimitExceeded` / 鉴权 / 参数错误直接 exit 1，不再浪费请求。
+单次运行不按次数、而是按**时长**循环（`MAX_SECONDS: '19200'`，即 320 分钟，job 超时 340 分钟留余量），所以被限流退避也不会提前撞超时。运行内每 30 / 40 秒一次创建请求，每 20 次重查一次云端同名实例。`TooManyRequests` 额外退避 30 秒；`LimitExceeded` / 鉴权 / 参数错误直接 exit 1，不再浪费请求。
+
+cron 只是看门狗：一次 run 提前死了，下一轮 10 分钟内接上；正常结束（`no capacity in this run`）后也由下一轮补位。注意 GitHub 的 cron 可能长时间不触发，所以真正干活的是 run 内部的长循环。
 
 ## 一、准备仓库
 

@@ -25,7 +25,7 @@ env:
   BOOT_GB: '100'
   SHAPE: VM.Standard.A1.Flex
   INTERVAL: '30'
-  ATTEMPTS: '600'
+  MAX_SECONDS: '19200'
   ADS: 'DFSB:PHX-AD-1,DFSB:PHX-AD-2,DFSB:PHX-AD-3'
 
 jobs:
@@ -78,7 +78,10 @@ jobs:
           IFS=',' read -ra AD_ARR <<< "$ADS"
           META=$(printf '{"ssh_authorized_keys":"%s"}' "$SSH_PUBLIC_KEY")
 
-          for i in $(seq 1 "$ATTEMPTS"); do
+          deadline=$(( $(date +%s) + MAX_SECONDS ))
+          i=0
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            i=$(( i + 1 ))
             # a long run must re-check the cloud now and then, not only once at the start
             if (( i % 20 == 0 )); then
               dup=$(live_ids)
@@ -129,7 +132,7 @@ jobs:
             sleep "$INTERVAL"
           done
 
-          echo "no capacity in this run, next scheduled run will retry"
+          echo "no capacity in this run ($i attempts), next scheduled run will retry"
           echo "LAUNCHED=false" >> "$GITHUB_OUTPUT"
 
       - name: Terminate duplicates, keep the oldest
