@@ -26,6 +26,7 @@ env:
   SHAPE: VM.Standard.A1.Flex
   INTERVAL: '30'
   MAX_SECONDS: '19200'
+  JITTER_MAX: '20'
   ADS: 'DFSB:PHX-AD-1,DFSB:PHX-AD-2,DFSB:PHX-AD-3'
 
 jobs:
@@ -66,6 +67,9 @@ jobs:
               --raw-output 2>/dev/null | grep -o 'ocid1\.instance[^ ,]*' || true
           }
 
+          # de-phase from the sibling workflow, otherwise the two runs throttle each other
+          sleep $(( RANDOM % JITTER_MAX ))
+
           existing=$(live_ids)
           if [ -n "$existing" ]; then
             echo "already exists, nothing to launch:"
@@ -80,6 +84,7 @@ jobs:
 
           deadline=$(( $(date +%s) + MAX_SECONDS ))
           i=0
+          backoff=0
           while [ "$(date +%s)" -lt "$deadline" ]; do
             i=$(( i + 1 ))
             # a long run must re-check the cloud now and then, not only once at the start
@@ -119,8 +124,11 @@ jobs:
               *"Out of host capacity"*)
                 echo "attempt $i @ $AD: out of capacity" ;;
               *TooManyRequests*)
-                echo "attempt $i @ $AD: throttled, backing off"
-                sleep $(( INTERVAL + 30 ))
+                # exponential: INTERVAL -> 2x -> cap at 3x, reset by any non-throttled reply
+                if [ "$backoff" -eq 0 ]; then backoff=$INTERVAL; else backoff=$(( backoff * 2 )); fi
+                [ "$backoff" -gt $(( INTERVAL * 3 )) ] && backoff=$(( INTERVAL * 3 ))
+                echo "attempt $i @ $AD: throttled, backing off ${backoff}s"
+                sleep "$backoff"
                 continue ;;
               *LimitExceeded*|*QuotaExceeded*|*NotAuthenticated*|*NotAuthorized*|*InvalidParameter*|*CannotParseRequest*)
                 echo "::error::fatal error ($code_hint), retrying will not help"
@@ -129,6 +137,7 @@ jobs:
               *)
                 echo "attempt $i @ $AD: error ($code_hint)" ;;
             esac
+            backoff=0
             sleep "$INTERVAL"
           done
 
