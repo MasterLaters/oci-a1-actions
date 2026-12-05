@@ -168,3 +168,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh workflow disable "$GITHUB_WORKFLOW"
+
+      # cron only fires sporadically on new repos, so chain run -> run with no gap.
+      - name: Chain the next run
+        if: steps.grab.outputs.LAUNCHED != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run "$GITHUB_WORKFLOW" --ref "$GITHUB_REF_NAME"
