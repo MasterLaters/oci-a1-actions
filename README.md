@@ -36,16 +36,37 @@ public 仓库的运行日志人人可看，所以 workflow 第一段就定义了
 .github/workflows/grab-4c24g.yml   4 OCPU / 24 GB / 200 GB  每 10 分钟触发；单次运行持续 320 分钟
 ```
 
-单次运行不按次数、而是按**时长**循环（`MAX_SECONDS: '19200'`，即 320 分钟，job 超时 340 分钟留余量），所以被限流退避也不会提前撞超时。运行内每 30 / 40 秒一次创建请求，每 20 次重查一次云端同名实例。被限流（`TooManyRequests`）时指数退避：`INTERVAL` → 2× → 封顶 3×，任何非限流回应都会把它重置回基线。启动时有 0–20 秒随机抖动（`JITTER_MAX`），避免两个 workflow 同拍互撞。`LimitExceeded` / 鉴权 / 参数错误直接 exit 1，不再浪费请求。
+单次运行按**时长**循环（`MAX_SECONDS: '19200'`，即 320 分钟，job 超时 340 分钟留余量），所以被限流退避也不会提前撞超时。
+
+## 规格策略：先小后大
+
+容量总是先出现在小规格上，所以每个 workflow 按尝试次序交替提问：
+
+| workflow | 奇数次尝试 | 偶数次尝试 | 最终目标 |
+|---|---|---|---|
+| grab-a1-2c12g | 1 OCPU / 6 GB / 50 GB | 2 OCPU / 12 GB / 100 GB | 2C / 12G / 100G |
+| grab-a1-4c24g | 2 OCPU / 12 GB / 100 GB | 4 OCPU / 24 GB / 200 GB | 4C / 24G / 200G |
+
+任何一次命中后，`Escalate to target spec` 会：停实例 → 改 `shape-config` → 扩引导卷 → 启动。改配置有 1–2 分钟停机；扩容失败不会把实例丢在停机状态，它按当前规格继续跑，下一轮 run 会再试。
+
+## 节流
+
+运行内每 45 秒一次创建请求，每 20 次重查一次云端同名实例。被限流（`TooManyRequests`）时指数退避：`INTERVAL` → 2× → 封顶 3×，任何非限流回应都会重置回基线。启动时有 0–20 秒随机抖动（`JITTER_MAX`），避免两个 workflow 同拍互撞。`LimitExceeded` / 鉴权 / 参数错误直接 exit 1，不再浪费请求。
 
 cron 只是兜底：一次 run 提前死了，下一轮 10 分钟内接上。
 
-**真正的连续性靠 run 自己接力**：跑满 320 分钟仍没容量时，最后一步 `Chain the next run` 用 `curl` 直接 POST `/actions/workflows/<file>/dispatches` 拉下一轮，所以前后几乎无缝，不依赖 cron 是否触发（实测新仓库的 cron 稀疏到几个小时才来一次，曾出现 1.4 小时空档）。
+**真正的连续性靠 run 自己接力**：跑满 320 分钟仍没容量时，`Chain the next run` 用 `curl` 直接 POST `/actions/workflows/<file>/dispatches` 拉下一轮，所以前后几乎无缝，不依赖 cron 是否触发（实测新仓库的 cron 稀疏到几个小时才来一次，曾出现 1.4 小时空档）。条件写成 `always() && LAUNCHED != 'true'`，job 撞超时被 cancel 也能接上。
 
 注意两点，否则接力会静默失败：
 
 - 这个步骤没有 checkout，`gh workflow run` 会报 `fatal: not a git repository`，所以直接用 API，不要用 gh
-- 仓库 Settings → Actions → General 的 Workflow permissions 必须是 **Read and write**，否则 `GITHUB_TOKEN` 调 dispatch 会 403（workflow 里的 `permissions: actions: write` 只申请、不能突破仓库级设置）抢到实例时走的是另一条分支：清重复 → 自动 `disable`，不会再接力。
+- 仓库 Settings → Actions → General 的 Workflow permissions 必须是 **Read and write**，否则 `GITHUB_TOKEN` 调 dispatch 会 403（workflow 里的 `permissions: actions: write` 只申请、不能突破仓库级设置）
+
+抢到实例后走另一条分支：清重复 → 升级规格 → 通知 → 自动 `disable`，不会再接力。升级那步若失败，`disable` 会被跳过，下一轮 run 检测到同名实例后会再升级一次。
+
+## 通知（可选）
+
+加一个 `DISCORD_WEBHOOK_URL` secret（Discord 频道 → Integrations → Webhooks → Copy URL）就会在抢到并升级后发一条消息；不配这个 secret 则跳过，不报错。
 
 ## 一、准备仓库
 

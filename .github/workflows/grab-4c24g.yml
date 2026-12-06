@@ -5,6 +5,9 @@ name: grab-a1-4c24g
 # Layer 2: every attempt checks the cloud for a live instance with the same display name.
 # Layer 3: after a success, extra live instances with this name are terminated (keep oldest).
 # Layer 4: after a success, the workflow disables itself.
+#
+# Strategy: ask for the small spec on odd attempts (much more likely to have capacity),
+# the target spec on even attempts, then escalate the instance to the target afterwards.
 
 on:
   schedule:
@@ -20,11 +23,14 @@ concurrency:
 
 env:
   LABEL: prysm-4c24g
-  OCPUS: '4'
-  MEM_GB: '24'
-  BOOT_GB: '200'
   SHAPE: VM.Standard.A1.Flex
-  INTERVAL: '40'
+  TARGET_OCPUS: '4'
+  TARGET_MEM_GB: '24'
+  TARGET_BOOT_GB: '200'
+  SMALL_OCPUS: '2'
+  SMALL_MEM_GB: '12'
+  SMALL_BOOT_GB: '100'
+  INTERVAL: '45'
   MAX_SECONDS: '19200'
   JITTER_MAX: '20'
   ADS: 'DFSB:PHX-AD-1,DFSB:PHX-AD-2,DFSB:PHX-AD-3'
@@ -74,7 +80,7 @@ jobs:
           if [ -n "$existing" ]; then
             echo "already exists, nothing to launch:"
             echo "$existing" | redact
-            # treat as done: dedupe below repairs extras, and the workflow disables itself
+            # treat as done: the escalation step brings it up to the target spec
             echo "LAUNCHED=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -85,8 +91,10 @@ jobs:
           deadline=$(( $(date +%s) + MAX_SECONDS ))
           i=0
           backoff=0
+
           while [ "$(date +%s)" -lt "$deadline" ]; do
             i=$(( i + 1 ))
+
             # a long run must re-check the cloud now and then, not only once at the start
             if (( i % 20 == 0 )); then
               dup=$(live_ids)
@@ -97,22 +105,32 @@ jobs:
                 exit 0
               fi
             fi
+
             AD="${AD_ARR[$(( (i - 1) % ${#AD_ARR[@]} ))]}"
+
+            if (( i % 2 == 1 )); then
+              oc=$SMALL_OCPUS; mem=$SMALL_MEM_GB; boot=$SMALL_BOOT_GB
+              tier="small ${SMALL_OCPUS}C/${SMALL_MEM_GB}G/${SMALL_BOOT_GB}G"
+            else
+              oc=$TARGET_OCPUS; mem=$TARGET_MEM_GB; boot=$TARGET_BOOT_GB
+              tier="target ${TARGET_OCPUS}C/${TARGET_MEM_GB}G/${TARGET_BOOT_GB}G"
+            fi
+
             out=$(oci compute instance launch --no-retry \
               --compartment-id "$COMPARTMENT_ID" \
               --availability-domain "$AD" \
               --shape "$SHAPE" \
-              --shape-config "{\"ocpus\":$OCPUS,\"memoryInGBs\":$MEM_GB}" \
+              --shape-config "{\"ocpus\":$oc,\"memoryInGBs\":$mem}" \
               --image-id "$IMAGE_ID" \
               --subnet-id "$SUBNET_ID" \
               --assign-public-ip true \
               --display-name "$LABEL" \
-              --boot-volume-size-in-gbs "$BOOT_GB" \
+              --boot-volume-size-in-gbs "$boot" \
               --metadata "$META" \
               --query 'data.id' --raw-output 2>&1) || true
 
             if echo "$out" | grep -q 'ocid1\.instance'; then
-              echo "LAUNCHED $LABEL $out" | redact
+              echo "LAUNCHED $LABEL ($tier) $out" | redact
               echo "LAUNCHED=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
@@ -122,12 +140,12 @@ jobs:
 
             case "$out" in
               *"Out of host capacity"*)
-                echo "attempt $i @ $AD: out of capacity" ;;
+                echo "attempt $i @ $AD [$tier]: out of capacity" ;;
               *TooManyRequests*)
                 # exponential: INTERVAL -> 2x -> cap at 3x, reset by any non-throttled reply
                 if [ "$backoff" -eq 0 ]; then backoff=$INTERVAL; else backoff=$(( backoff * 2 )); fi
                 [ "$backoff" -gt $(( INTERVAL * 3 )) ] && backoff=$(( INTERVAL * 3 ))
-                echo "attempt $i @ $AD: throttled, backing off ${backoff}s"
+                echo "attempt $i @ $AD [$tier]: throttled, backing off ${backoff}s"
                 sleep "$backoff"
                 continue ;;
               *LimitExceeded*|*QuotaExceeded*|*NotAuthenticated*|*NotAuthorized*|*InvalidParameter*|*CannotParseRequest*)
@@ -135,13 +153,13 @@ jobs:
                 echo "LAUNCHED=false" >> "$GITHUB_OUTPUT"
                 exit 1 ;;
               *)
-                echo "attempt $i @ $AD: error ($code_hint)" ;;
+                echo "attempt $i @ $AD [$tier]: error ($code_hint)" ;;
             esac
             backoff=0
             sleep "$INTERVAL"
           done
 
-          echo "no capacity in this run ($i attempts), next scheduled run will retry"
+          echo "no capacity in this run ($i attempts), next run will retry"
           echo "LAUNCHED=false" >> "$GITHUB_OUTPUT"
 
       - name: Terminate duplicates, keep the oldest
@@ -172,6 +190,75 @@ jobs:
             oci compute instance terminate --instance-id "$id" --force || true
           done
 
+      - name: Escalate to target spec
+        if: always() && steps.grab.outputs.LAUNCHED == 'true'
+        env:
+          OCI_CLI_USER: ${{ secrets.OCI_CLI_USER }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CLI_FINGERPRINT }}
+          OCI_CLI_TENANCY: ${{ secrets.OCI_CLI_TENANCY }}
+          OCI_CLI_REGION: ${{ secrets.OCI_CLI_REGION }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CLI_KEY_CONTENT }}
+          COMPARTMENT_ID: ${{ secrets.OCI_COMPARTMENT_ID }}
+        run: |
+          set -uo pipefail
+          id=$(oci compute instance list --no-retry --compartment-id "$COMPARTMENT_ID" \
+                 --display-name "$LABEL" \
+                 --query 'data[?"lifecycle-state"!=`TERMINATED`].id | [0]' --raw-output)
+          if [ -z "$id" ] || [ "$id" = "null" ]; then
+            echo "no live instance found, nothing to escalate"
+            exit 0
+          fi
+
+          same() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a+0==b+0)}'; }
+
+          cur_ocpus=$(oci compute instance get --no-retry --instance-id "$id" \
+                        --query 'data."shape-config".ocpus' --raw-output)
+          cur_mem=$(oci compute instance get --no-retry --instance-id "$id" \
+                      --query 'data."shape-config".memoryInGBs' --raw-output)
+          echo "current spec: ${cur_ocpus}C/${cur_mem}G"
+
+          if same "$cur_ocpus" "$TARGET_OCPUS" && same "$cur_mem" "$TARGET_MEM_GB"; then
+            echo "already at target spec"
+          else
+            echo "escalating to ${TARGET_OCPUS}C/${TARGET_MEM_GB}G"
+            oci compute instance action --no-retry --instance-id "$id" --action STOP \
+              --wait-for-state STOPPED --wait-interval-seconds 5 || true
+            oci compute instance update --no-retry --instance-id "$id" \
+              --shape-config "{\"ocpus\":$TARGET_OCPUS,\"memoryInGBs\":$TARGET_MEM_GB}" || true
+          fi
+
+          bv=$(oci compute boot-volume-attachment list --no-retry --instance-id "$id" \
+                 --query 'data[0]."boot-volume-id"' --raw-output)
+          if [ -n "$bv" ] && [ "$bv" != "null" ]; then
+            cur_size=$(oci bv boot-volume get --no-retry --boot-volume-id "$bv" \
+                          --query 'data."size-in-gbs"' --raw-output)
+            if [ "${cur_size:-0}" -lt "$TARGET_BOOT_GB" ]; then
+              echo "resizing boot volume: ${cur_size}G -> ${TARGET_BOOT_GB}G"
+              oci bv boot-volume update --no-retry --boot-volume-id "$bv" \
+                --size-in-gbs "$TARGET_BOOT_GB" || true
+            fi
+          fi
+
+          state=$(oci compute instance get --no-retry --instance-id "$id" \
+                    --query 'data."lifecycle-state"' --raw-output)
+          if [ "$state" != "RUNNING" ]; then
+            oci compute instance action --no-retry --instance-id "$id" --action START \
+              --wait-for-state RUNNING --wait-interval-seconds 5 || true
+          fi
+          echo "final spec: $(oci compute instance get --no-retry --instance-id "$id" \
+            --query 'data."shape-config"' --raw-output | tr -d '\n')"
+
+      - name: Notify Discord
+        if: steps.grab.outputs.LAUNCHED == 'true'
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          [ -n "${DISCORD_WEBHOOK_URL:-}" ] || { echo "no DISCORD_WEBHOOK_URL secret, skipping"; exit 0; }
+          curl -s -o /dev/null -w 'discord %{http_code}\n' -X POST \
+            -H 'Content-Type: application/json' \
+            -d "{\"content\":\"OCI: $LABEL 已创建（$GITHUB_REPOSITORY）\"}" \
+            "$DISCORD_WEBHOOK_URL"
+
       - name: Disable this workflow
         if: steps.grab.outputs.LAUNCHED == 'true'
         env:
@@ -180,13 +267,13 @@ jobs:
 
       # cron only fires sporadically on new repos, so chain run -> run with no gap.
       - name: Chain the next run
-        if: steps.grab.outputs.LAUNCHED != 'true'
+        if: always() && steps.grab.outputs.LAUNCHED != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WORKFLOW_FILE: grab-4c24g.yml
         run: |
           set -uo pipefail
-          # gh/curl do not sit in a checkout here, so hit the API directly
+          # no checkout here, so hit the API directly instead of gh workflow run
           code=$(curl -s -o /tmp/chain.out -w '%{http_code}' -X POST \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
