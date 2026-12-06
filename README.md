@@ -40,7 +40,12 @@ public 仓库的运行日志人人可看，所以 workflow 第一段就定义了
 
 cron 只是兜底：一次 run 提前死了，下一轮 10 分钟内接上。
 
-**真正的连续性靠 run 自己接力**：跑满 320 分钟仍没容量时，最后一步 `Chain the next run` 会 `gh workflow run` 再拉一次自己，所以前后两轮几乎无缝，不依赖 cron 是否触发（实测新仓库的 cron 稀疏到几个小时才来一次，曾出现 1.4 小时空档）。抢到实例时走的是另一条分支：清重复 → 自动 `disable`，不会再接力。
+**真正的连续性靠 run 自己接力**：跑满 320 分钟仍没容量时，最后一步 `Chain the next run` 用 `curl` 直接 POST `/actions/workflows/<file>/dispatches` 拉下一轮，所以前后几乎无缝，不依赖 cron 是否触发（实测新仓库的 cron 稀疏到几个小时才来一次，曾出现 1.4 小时空档）。
+
+注意两点，否则接力会静默失败：
+
+- 这个步骤没有 checkout，`gh workflow run` 会报 `fatal: not a git repository`，所以直接用 API，不要用 gh
+- 仓库 Settings → Actions → General 的 Workflow permissions 必须是 **Read and write**，否则 `GITHUB_TOKEN` 调 dispatch 会 403（workflow 里的 `permissions: actions: write` 只申请、不能突破仓库级设置）抢到实例时走的是另一条分支：清重复 → 自动 `disable`，不会再接力。
 
 ## 一、准备仓库
 
