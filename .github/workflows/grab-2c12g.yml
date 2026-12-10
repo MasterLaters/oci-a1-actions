@@ -135,7 +135,7 @@ jobs:
               exit 0
             fi
 
-            code_hint=$(echo "$out" | grep -oE '"code": *"[A-Za-z]+"' | head -1 | cut -d'"' -f4)
+            code_hint=$(echo "$out" | grep -oE '"code": *"[A-Za-z]+"' | head -1 | cut -d'"' -f4 || true)
             [ -n "$code_hint" ] || code_hint=unknown
 
             case "$out" in
@@ -151,6 +151,7 @@ jobs:
               *LimitExceeded*|*QuotaExceeded*|*NotAuthenticated*|*NotAuthorized*|*InvalidParameter*|*CannotParseRequest*)
                 echo "::error::fatal error ($code_hint), retrying will not help"
                 echo "LAUNCHED=false" >> "$GITHUB_OUTPUT"
+                echo "FATAL=true" >> "$GITHUB_OUTPUT"
                 exit 1 ;;
               *)
                 echo "attempt $i @ $AD [$tier]: error ($code_hint)" ;;
@@ -267,7 +268,7 @@ jobs:
 
       # cron only fires sporadically on new repos, so chain run -> run with no gap.
       - name: Chain the next run
-        if: always() && steps.grab.outputs.LAUNCHED != 'true'
+        if: always() && steps.grab.outputs.LAUNCHED != 'true' && steps.grab.outputs.FATAL != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WORKFLOW_FILE: grab-2c12g.yml
